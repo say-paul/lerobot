@@ -15,23 +15,38 @@
 # limitations under the License.
 
 import logging
+from contextlib import nullcontext
 
 import torch
+
+logger = logging.getLogger(__name__)
+
+
+def detect_gpu_vendor() -> str:
+    """Detect the GPU vendor from the active PyTorch backend.
+
+    Returns ``"amd"`` (ROCm/HIP), ``"nvidia"`` (CUDA), or ``"cpu"``.
+    """
+    if torch.version.hip is not None:
+        return "amd"
+    if torch.cuda.is_available():
+        return "nvidia"
+    return "cpu"
 
 
 def auto_select_torch_device() -> torch.device:
     """Tries to select automatically a torch device."""
     if torch.cuda.is_available():
-        logging.info("Cuda backend detected, using cuda.")
+        logger.info("Cuda backend detected, using cuda.")
         return torch.device("cuda")
     elif torch.backends.mps.is_available():
-        logging.info("Metal backend detected, using mps.")
+        logger.info("Metal backend detected, using mps.")
         return torch.device("mps")
     elif torch.xpu.is_available():
-        logging.info("Intel XPU backend detected, using xpu.")
+        logger.info("Intel XPU backend detected, using xpu.")
         return torch.device("xpu")
     else:
-        logging.warning("No accelerated backend detected. Using default cpu, this will be slow.")
+        logger.warning("No accelerated backend detected. Using default cpu, this will be slow.")
         return torch.device("cpu")
 
 
@@ -60,11 +75,11 @@ def get_safe_torch_device(try_device: str, log: bool = False) -> torch.device:
     elif try_device == "cpu":
         device = torch.device("cpu")
         if log:
-            logging.warning("Using CPU, this will be slow.")
+            logger.warning("Using CPU, this will be slow.")
     else:
         device = torch.device(try_device)
         if log:
-            logging.warning(f"Using custom {try_device} device.")
+            logger.warning(f"Using custom {try_device} device.")
     return device
 
 
@@ -97,10 +112,10 @@ def get_safe_dtype(dtype: torch.dtype, device: str | torch.device):
             # The `has_fp64` flag is returned by `torch.xpu.get_device_capability()`
             # when available; if False, we fall back to float32 for compatibility.
             if not device_capability.get("has_fp64", False):
-                logging.warning(f"Device {device} does not support float64, using float32 instead.")
+                logger.warning(f"Device {device} does not support float64, using float32 instead.")
                 return torch.float32
         else:
-            logging.warning(
+            logger.warning(
                 f"Device {device} capability check failed. Assuming no support for float64, using float32 instead."
             )
             return torch.float32
@@ -130,3 +145,28 @@ def is_amp_available(device: str):
         return False
     else:
         raise ValueError(f"Unknown device '{device}.")
+
+
+def get_autocast_context(device_type: str, dtype: torch.dtype = torch.bfloat16):
+    """Return a device-safe autocast context manager.
+
+    A hardcoded `torch.autocast(dtype=torch.bfloat16)` breaks on backends without AMP (MPS) and
+    misbehaves on pre-Ampere CUDA. Instead:
+      - no AMP support (e.g. mps): `nullcontext()`, i.e. the tensors' native dtype
+      - CPU with a dtype its autocast does not implement (notably float32): `nullcontext()`, since
+        `torch.autocast` would accept it and then warn-and-disable on every call
+      - CUDA asking for bf16 on compute capability < 8.0: fall back to fp16
+      - otherwise: `torch.autocast(device_type, dtype)`
+    """
+    if not is_amp_available(device_type):
+        return nullcontext()
+    if device_type == "cpu" and dtype not in (torch.bfloat16, torch.float16):
+        return nullcontext()
+    if (
+        device_type == "cuda"
+        and dtype == torch.bfloat16
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability()[0] < 8
+    ):
+        dtype = torch.float16
+    return torch.autocast(device_type=device_type, dtype=dtype)
